@@ -1469,7 +1469,73 @@ class DiscordAdapter(BasePlatformAdapter):
             logger.error("[%s] Failed to send Discord message: %s", self.name, e, exc_info=True)
             return SendResult(success=False, error=str(e))
 
-    async def _send_to_forum(self, forum_channel: Any, content: str) -> SendResult:
+    async def create_thread(
+        self,
+        *,
+        parent_channel_id: str,
+        name: str,
+        content: str = "",
+    ) -> SendResult:
+        """Create a representative Discord work thread and seed it.
+
+        Forum channels are created as forum posts; normal text channels get a
+        public thread plus a starter message inside that thread.  The returned
+        raw_response includes ``thread_id`` so callers can subscribe future
+        notifications to the representative surface.
+        """
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+
+        try:
+            channel = self._client.get_channel(int(parent_channel_id))
+            if not channel:
+                channel = await self._client.fetch_channel(int(parent_channel_id))
+            if not channel:
+                return SendResult(success=False, error=f"Channel {parent_channel_id} not found")
+
+            if self._is_forum_parent(channel):
+                return await self._send_to_forum(
+                    channel,
+                    content or name,
+                    thread_name=name[:100] or "Kanban work",
+                )
+
+            thread_kwargs: Dict[str, Any] = {
+                "name": name[:100] or "Kanban work",
+                "auto_archive_duration": 1440,
+            }
+            if DISCORD_AVAILABLE and hasattr(discord, "ChannelType"):
+                thread_kwargs["type"] = discord.ChannelType.public_thread
+            try:
+                thread = await channel.create_thread(**thread_kwargs)
+            except TypeError:
+                thread_kwargs.pop("type", None)
+                thread = await channel.create_thread(**thread_kwargs)
+
+            formatted = self.format_message(content or name)
+            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+            message_ids = []
+            for chunk in chunks:
+                msg = await thread.send(content=chunk)
+                message_ids.append(str(msg.id))
+
+            thread_id = str(getattr(thread, "id", ""))
+            return SendResult(
+                success=True,
+                message_id=message_ids[0] if message_ids else thread_id,
+                raw_response={"message_ids": message_ids, "thread_id": thread_id},
+            )
+        except Exception as e:  # pragma: no cover - defensive logging
+            logger.error("[%s] Failed to create Discord thread: %s", self.name, e, exc_info=True)
+            return SendResult(success=False, error=str(e))
+
+    async def _send_to_forum(
+        self,
+        forum_channel: Any,
+        content: str,
+        *,
+        thread_name: Optional[str] = None,
+    ) -> SendResult:
         """Create a thread post in a forum channel with the message as starter content.
 
         Forum channels (type 15) don't support direct messages.  Instead we
@@ -1483,7 +1549,7 @@ class DiscordAdapter(BasePlatformAdapter):
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
 
-        thread_name = _derive_forum_thread_name(content)
+        thread_name = thread_name or _derive_forum_thread_name(content)
 
         starter_content = chunks[0] if chunks else thread_name
 

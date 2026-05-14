@@ -1281,6 +1281,7 @@ class GatewayRunner:
         # Key: session_key, Value: parsed reasoning config dict.
         self._session_reasoning_overrides: Dict[str, Dict[str, Any]] = {}
         self._kanban_notifier_profile = self._active_profile_name()
+        self._kanban_discord_work_surfaces = self._load_kanban_discord_work_surfaces()
         # Teams meeting pipeline runtime (bound later when msgraph_webhook adapter exists).
         self._teams_pipeline_runtime = None
         self._teams_pipeline_runtime_error: Optional[str] = None
@@ -8399,6 +8400,184 @@ class GatewayRunner:
         )
 
 
+    @staticmethod
+    def _neutralize_discord_work_text(value: Any) -> str:
+        """Return text safe to echo into Discord work surfaces.
+
+        Kanban titles/bodies are user-supplied.  Neutralize mention markers
+        and strip control characters before using them in channel posts or
+        thread names so a task called ``@everyone`` cannot ping the server.
+        """
+        text = str(value or "")
+        text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
+        text = text.replace("@", "@\u200b")
+        return re.sub(r"[ \t]+", " ", text).strip()
+
+    @classmethod
+    def _kanban_discord_thread_title(cls, *, task_id: str, assignee: str | None, title: str | None) -> str:
+        base = cls._neutralize_discord_work_text(
+            f"{assignee}: {title}" if assignee and title else (title or task_id)
+        )
+        base = re.sub(r"\s+", " ", base).strip(" .") or task_id
+        return base[:95]
+
+    @staticmethod
+    def _normalize_kanban_discord_work_surfaces(raw: Any) -> Dict[str, Dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return {}
+        normalized: Dict[str, Dict[str, Any]] = {}
+        for key, value in raw.items():
+            assignee = str(key or "").strip().lower()
+            if not assignee:
+                continue
+            if isinstance(value, str):
+                value = {"chat_id": value}
+            if not isinstance(value, dict):
+                continue
+            chat_id = str(value.get("chat_id") or value.get("channel_id") or "").strip()
+            thread_id = str(value.get("thread_id") or "").strip()
+            if not chat_id:
+                continue
+            normalized[assignee] = {
+                "chat_id": chat_id,
+                "thread_id": thread_id or None,
+                "create_thread": bool(value.get("create_thread") or value.get("create")),
+            }
+        return normalized
+
+    @classmethod
+    def _load_kanban_discord_work_surfaces(cls) -> Dict[str, Dict[str, Any]]:
+        """Load assignee→Discord work-surface mapping for owned gateways.
+
+        Disabled by default for upstream Hermes.  Mike/Fred-owned gateway
+        deployments opt in via either config.yaml:
+
+            kanban:
+              discord_work_surfaces:
+                dev: {chat_id: "...", create_thread: true}
+
+        or ``HERMES_KANBAN_DISCORD_WORK_SURFACES`` containing the same JSON.
+        """
+        raw_env = os.environ.get("HERMES_KANBAN_DISCORD_WORK_SURFACES", "").strip()
+        if raw_env:
+            try:
+                return cls._normalize_kanban_discord_work_surfaces(json.loads(raw_env))
+            except Exception as exc:
+                logger.warning("invalid HERMES_KANBAN_DISCORD_WORK_SURFACES: %s", exc)
+                return {}
+        cfg = _load_gateway_config()
+        raw_cfg = cfg_get(cfg, "kanban", "discord_work_surfaces", default=None)
+        if raw_cfg is None:
+            raw_cfg = cfg_get(cfg, "kanban", "discord_work_threads", default=None)
+        return cls._normalize_kanban_discord_work_surfaces(raw_cfg)
+
+    @classmethod
+    def _format_kanban_discord_work_post(cls, task: Any, task_id: str) -> str:
+        title = cls._neutralize_discord_work_text(getattr(task, "title", "") or task_id)
+        body = cls._neutralize_discord_work_text(getattr(task, "body", "") or "")
+        assignee = cls._neutralize_discord_work_text(getattr(task, "assignee", "") or "")
+        lines = [
+            f"Kanban task id: {task_id}",
+            f"Assignee: {assignee or 'unassigned'}",
+            f"Title: {title}",
+        ]
+        if body:
+            lines.extend(["", body])
+        return "\n".join(lines)
+
+    async def _publish_kanban_discord_work_surface(
+        self,
+        *,
+        task_id: str,
+        requested_board: str | None,
+    ) -> tuple[bool, str | None]:
+        """Post a newly-created task to its mapped Discord work surface.
+
+        Returns ``(published, thread_id)``.  Failures are logged and do not
+        interrupt the normal `/kanban create` response or originating-source
+        subscription.
+        """
+        try:
+            from gateway.config import Platform
+            from hermes_cli import kanban_db as _kb
+
+            adapter = getattr(self, "adapters", {}).get(Platform.DISCORD)
+            surfaces = getattr(self, "_kanban_discord_work_surfaces", None)
+            if surfaces is None:
+                surfaces = self._load_kanban_discord_work_surfaces()
+                self._kanban_discord_work_surfaces = surfaces
+            if not adapter or not surfaces:
+                return False, None
+
+            def _task_lookup():
+                conn = _kb.connect(board=requested_board)
+                try:
+                    return _kb.get_task(conn, task_id)
+                finally:
+                    conn.close()
+
+            task = await asyncio.to_thread(_task_lookup)
+            assignee = (getattr(task, "assignee", None) or "").strip().lower() if task else ""
+            surface = surfaces.get(assignee) or surfaces.get("default")
+            if not task or not surface:
+                return False, None
+
+            chat_id = str(surface.get("chat_id") or "").strip()
+            if not chat_id:
+                return False, None
+            thread_id = surface.get("thread_id")
+            content = self._format_kanban_discord_work_post(task, task_id)
+
+            result = None
+            if thread_id:
+                result = await adapter.send(chat_id, content, metadata={"thread_id": str(thread_id)})
+                work_thread_id = str(thread_id)
+            elif surface.get("create_thread") and callable(getattr(adapter, "create_thread", None)):
+                result = await adapter.create_thread(
+                    parent_channel_id=chat_id,
+                    name=self._kanban_discord_thread_title(
+                        task_id=task_id,
+                        assignee=getattr(task, "assignee", None),
+                        title=getattr(task, "title", None),
+                    ),
+                    content=content,
+                )
+                raw = getattr(result, "raw_response", None) or {}
+                work_thread_id = str(raw.get("thread_id") or "").strip() or None
+            else:
+                result = await adapter.send(chat_id, content)
+                raw = getattr(result, "raw_response", None) or {}
+                work_thread_id = str(raw.get("thread_id") or "").strip() or None
+
+            if result is not None and getattr(result, "success", True) is False:
+                logger.warning(
+                    "kanban representative Discord work post failed for %s: %s",
+                    task_id,
+                    getattr(result, "error", None),
+                )
+                return False, None
+
+            def _sub_work_surface():
+                conn = _kb.connect(board=requested_board)
+                try:
+                    _kb.add_notify_sub(
+                        conn,
+                        task_id=task_id,
+                        platform="discord",
+                        chat_id=chat_id,
+                        thread_id=work_thread_id,
+                        user_id=None,
+                        notifier_profile=getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),
+                    )
+                finally:
+                    conn.close()
+
+            await asyncio.to_thread(_sub_work_surface)
+            return True, work_thread_id
+        except Exception as exc:
+            logger.warning("kanban representative Discord work surface failed for %s: %s", task_id, exc)
+            return False, None
+
     async def _handle_kanban_command(self, event: MessageEvent) -> str:
         """Handle /kanban — delegate to the shared kanban CLI.
 
@@ -8459,6 +8638,7 @@ class GatewayRunner:
             m = re.search(r"Created\s+(t_[0-9a-f]+)\b", output)
             if m:
                 task_id = m.group(1)
+                platform_str = ""
                 try:
                     source = event.source
                     platform = getattr(source, "platform", None)
@@ -8490,6 +8670,21 @@ class GatewayRunner:
                         )
                 except Exception as exc:
                     logger.warning("kanban create auto-subscribe failed: %s", exc)
+                if platform_str == "discord":
+                    try:
+                        published, work_thread_id = await self._publish_kanban_discord_work_surface(
+                            task_id=task_id,
+                            requested_board=requested_board,
+                        )
+                        if published:
+                            detail = f" in Discord thread {work_thread_id}" if work_thread_id else " on Discord work surface"
+                            output = (
+                                output.rstrip()
+                                + "\n"
+                                + f"(posted representative work thread{detail}; terminal events subscribed)"
+                            )
+                    except Exception as exc:
+                        logger.warning("kanban representative Discord publish failed: %s", exc)
 
         # Gateway messages have practical length caps; truncate long
         # listings to keep the UX reasonable.

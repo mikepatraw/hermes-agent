@@ -199,6 +199,61 @@ class TestIsForumParent:
 
 
 @pytest.mark.asyncio
+async def test_create_thread_creates_public_thread_and_posts_seed_message():
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+
+    sent_msg = SimpleNamespace(id=202)
+    thread = SimpleNamespace(id=101, send=AsyncMock(return_value=sent_msg))
+    channel = SimpleNamespace(create_thread=AsyncMock(return_value=thread))
+    adapter._client = SimpleNamespace(
+        get_channel=lambda _chat_id: channel,
+        fetch_channel=AsyncMock(),
+    )
+
+    result = await adapter.create_thread(
+        parent_channel_id="999",
+        name="dev: Safe title",
+        content="Kanban task id: t_1234",
+    )
+
+    assert result.success is True
+    assert result.message_id == "202"
+    assert result.raw_response["thread_id"] == "101"
+    channel.create_thread.assert_awaited_once()
+    assert channel.create_thread.await_args.kwargs["name"] == "dev: Safe title"
+    thread.send.assert_awaited_once_with(content="Kanban task id: t_1234")
+
+
+@pytest.mark.asyncio
+async def test_create_thread_in_forum_uses_requested_thread_name_and_chunks_body():
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter.MAX_MESSAGE_LENGTH = 20
+
+    thread_ch = SimpleNamespace(id=555, send=AsyncMock(return_value=SimpleNamespace(id=501)))
+    thread = SimpleNamespace(id=555, message=SimpleNamespace(id=500), thread=thread_ch)
+    forum_channel = _discord_mod.ForumChannel()
+    forum_channel.id = 999
+    forum_channel.create_thread = AsyncMock(return_value=thread)
+    adapter._client = SimpleNamespace(
+        get_channel=lambda _chat_id: forum_channel,
+        fetch_channel=AsyncMock(),
+    )
+
+    result = await adapter.create_thread(
+        parent_channel_id="999",
+        name="dev: Safe title",
+        content="Kanban task id: t_1234\n" + ("A" * 50),
+    )
+
+    assert result.success is True
+    forum_channel.create_thread.assert_awaited_once()
+    assert forum_channel.create_thread.await_args.kwargs["name"] == "dev: Safe title"
+    assert forum_channel.create_thread.await_args.kwargs["content"]
+    assert thread_ch.send.await_count >= 1
+    assert result.raw_response["thread_id"] == "555"
+
+
+@pytest.mark.asyncio
 async def test_send_to_forum_creates_thread_post():
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
 

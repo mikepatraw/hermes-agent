@@ -479,3 +479,170 @@ async def test_gateway_create_autosubscribes_on_explicit_board(kanban_home):
         assert kb.list_notify_subs(conn) == []
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_create_posts_and_subscribes_representative_discord_thread(kanban_home):
+    """Discord-created kanban work should appear in the mapped assignee thread.
+
+    The originating Discord thread remains subscribed, and the mapped dev
+    representative surface gets its own task post plus terminal-event
+    subscription so dev/pa/etc. work is visible outside the requester thread.
+    """
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+    from gateway.platforms.base import SendResult
+
+    runner = object.__new__(GatewayRunner)
+    runner._kanban_notifier_profile = "default"
+    runner._kanban_discord_work_surfaces = {
+        "dev": {"chat_id": "dev-channel", "create_thread": True}
+    }
+
+    fake_adapter = MagicMock()
+    fake_adapter.create_thread = AsyncMock(
+        return_value=SendResult(
+            success=True,
+            message_id="starter-message",
+            raw_response={"thread_id": "dev-thread"},
+        )
+    )
+    runner.adapters = {Platform.DISCORD: fake_adapter}
+
+    source = SimpleNamespace(
+        platform=Platform.DISCORD,
+        chat_id="request-channel",
+        thread_id="request-thread",
+        user_id="requester",
+    )
+    event = SimpleNamespace(
+        text='/kanban create "Need @everyone review" --body "Body with @here" --assignee dev',
+        source=source,
+    )
+
+    out = await GatewayRunner._handle_kanban_command(runner, event)
+
+    assert "subscribed" in out.lower()
+    assert "dev-thread" in out
+    fake_adapter.create_thread.assert_awaited_once()
+    _, kwargs = fake_adapter.create_thread.call_args
+    assert kwargs["parent_channel_id"] == "dev-channel"
+    assert "Need @\u200beveryone review" in kwargs["content"]
+    assert "Body with @\u200bhere" in kwargs["content"]
+    assert "task id" in kwargs["content"].lower()
+
+    conn = kb.connect()
+    try:
+        subs = sorted(
+            kb.list_notify_subs(conn),
+            key=lambda row: (row["chat_id"], row.get("thread_id") or ""),
+        )
+    finally:
+        conn.close()
+
+    assert [(s["platform"], s["chat_id"], s["thread_id"]) for s in subs] == [
+        ("discord", "dev-channel", "dev-thread"),
+        ("discord", "request-channel", "request-thread"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gateway_create_selects_existing_representative_discord_thread(kanban_home):
+    """A mapping with thread_id posts into that existing Discord surface."""
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+    from gateway.platforms.base import SendResult
+
+    runner = object.__new__(GatewayRunner)
+    runner._kanban_notifier_profile = "default"
+    runner._kanban_discord_work_surfaces = {
+        "pa": {"chat_id": "pa-channel", "thread_id": "pa-thread"}
+    }
+
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="msg1"))
+    runner.adapters = {Platform.DISCORD: fake_adapter}
+
+    source = SimpleNamespace(
+        platform=Platform.DISCORD,
+        chat_id="request-channel",
+        thread_id="request-thread",
+        user_id="requester",
+    )
+    event = SimpleNamespace(
+        text='/kanban create "Resume draft" --body "Draft it" --assignee pa',
+        source=source,
+    )
+
+    out = await GatewayRunner._handle_kanban_command(runner, event)
+
+    assert "pa-thread" in out
+    fake_adapter.send.assert_awaited_once()
+    args, kwargs = fake_adapter.send.call_args
+    assert args[0] == "pa-channel"
+    assert "Resume draft" in args[1]
+    assert kwargs == {"metadata": {"thread_id": "pa-thread"}}
+
+    conn = kb.connect()
+    try:
+        subs = sorted(
+            kb.list_notify_subs(conn),
+            key=lambda row: (row["chat_id"], row.get("thread_id") or ""),
+        )
+    finally:
+        conn.close()
+
+    assert [(s["platform"], s["chat_id"], s["thread_id"]) for s in subs] == [
+        ("discord", "pa-channel", "pa-thread"),
+        ("discord", "request-channel", "request-thread"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gateway_create_skips_representative_discord_thread_for_non_discord_source(kanban_home):
+    """Only Discord-originated gateway creates mirror into Discord work threads."""
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+    from gateway.platforms.base import SendResult
+
+    runner = object.__new__(GatewayRunner)
+    runner._kanban_notifier_profile = "default"
+    runner._kanban_discord_work_surfaces = {
+        "dev": {"chat_id": "dev-channel", "create_thread": True}
+    }
+
+    fake_adapter = MagicMock()
+    fake_adapter.create_thread = AsyncMock(
+        return_value=SendResult(
+            success=True,
+            message_id="starter-message",
+            raw_response={"thread_id": "dev-thread"},
+        )
+    )
+    runner.adapters = {Platform.DISCORD: fake_adapter}
+
+    source = SimpleNamespace(
+        platform=Platform.TELEGRAM,
+        chat_id="telegram-chat",
+        thread_id="",
+        user_id="requester",
+    )
+    event = SimpleNamespace(
+        text='/kanban create "Telegram task" --assignee dev',
+        source=source,
+    )
+
+    out = await GatewayRunner._handle_kanban_command(runner, event)
+
+    assert "dev-thread" not in out
+    fake_adapter.create_thread.assert_not_awaited()
+
+    conn = kb.connect()
+    try:
+        subs = kb.list_notify_subs(conn)
+    finally:
+        conn.close()
+
+    assert [(s["platform"], s["chat_id"], s["thread_id"]) for s in subs] == [
+        ("telegram", "telegram-chat", ""),
+    ]
